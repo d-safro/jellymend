@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Jellymend: find and fix bad metadata in Jellyfin, using Sonarr and Radarr as the source of truth.
+"""Jellymend: find and fix bad metadata in Jellyfin.
 
 Checks every film, show and episode, and fixes in steps (each step is re-checked before the next):
   1. Wrong or missing match: a film or show whose TMDB/TVDB id isn't the one Radarr/Sonarr has for that
@@ -8,17 +8,22 @@ Checks every film, show and episode, and fixes in steps (each step is re-checked
      its naming format, then Jellyfin rescans.
   3. Missing description, date or poster, a placeholder title ("Episode 5", a file name, the show's name), or
      HTML in the description -> Jellyfin re-fetches the item (filling gaps only, never replacing).
-  4. Still missing -> title, description, date and episode number copied from Sonarr/Radarr.
+  4. Still missing -> filled from the metadata databases, first one that has it: TMDB and OMDb/IMDb (with a
+     free API key), TVmaze and AniList (no key needed), then Sonarr/Radarr. Episode numbers come from Sonarr,
+     which knows which episode each file is. Text is only taken in the library's language.
 Nothing is deleted, nothing Jellyfin already has is replaced, and locked items/fields are left alone.
 
 Usage:
   jellymend.py check        list what's wrong and what would be done (changes nothing)
   jellymend.py fix          check and fix; writes a JSON report of what's still wrong
 
-Configuration (environment variables or flags; Sonarr and Radarr are optional):
+Configuration (environment variables or flags; everything but Jellyfin is optional):
   JELLYFIN_URL  JELLYFIN_API_KEY   (required)
   SONARR_URL    SONARR_API_KEY
   RADARR_URL    RADARR_API_KEY
+  TMDB_API_KEY                     themoviedb.org (v3 key or v4 read token)
+  OMDB_API_KEY                     omdbapi.com (IMDb data)
+  --no-tvmaze / --no-anilist       don't ask these (they need no key)
   --path-map ARR_PATH=JELLYFIN_PATH  when Jellyfin sees the media under a different path than the arrs
                                      (repeatable), e.g. --path-map /tv=/media/tv
 """
@@ -35,11 +40,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 FIELDS = ("Overview,ProviderIds,Path,PremiereDate,ProductionYear,ImageTags,SeriesName,SeriesId,"
           "IndexNumber,ParentIndexNumber,LockedFields,LockData")
 HTML = re.compile(r"<[a-z/!][^>]*>|&(#\d+|[a-z]+);", re.I)
+UA = f"jellymend/{__version__} (+https://github.com/d-safro/jellymend)"
 
 
 class Api:
@@ -81,6 +87,7 @@ class Ctx:
         self.rename = args.rename
         self.settle = args.settle
         self.eps = {}
+        self.src = Sources(args)
 
     def jfpath(self, p):
         """An arr path as Jellyfin sees it."""
@@ -89,6 +96,207 @@ class Ctx:
             if p == a or p.startswith(a + "/"):
                 return j + p[len(a):]
         return p
+
+
+# ── metadata databases ──
+
+def strip_html(t):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", t or ""))).strip()
+
+
+def fits_language(text, lang):
+    """Is this text written in the library's language's script? (No Japanese titles in an English library.)"""
+    letters = [ch for ch in text or "" if ch.isalpha()]
+    if not letters:
+        return False
+    lang = (lang or "en").lower()[:2]
+    if lang in ("ja", "zh", "ko"):
+        return True
+    if lang in ("ru", "uk", "be", "bg", "sr", "mk", "kk"):
+        ok = sum("\u0400" <= ch <= "\u04ff" for ch in letters)
+    elif lang in ("el",):
+        ok = sum("\u0370" <= ch <= "\u03ff" for ch in letters)
+    else:  # Latin-script languages
+        ok = sum(ch < "\u0250" for ch in letters)
+    return ok / len(letters) >= 0.8
+
+
+class Web:
+    """GET JSON from a public API, politely (a short pause between calls, a few retries on rate limits)."""
+
+    def __init__(self, gap=0.6):
+        self.gap, self.last, self.cache = gap, 0.0, {}
+
+    def get(self, url, headers=None, body=None):
+        key = (url, json.dumps(body) if body else None)
+        if key in self.cache:
+            return self.cache[key]
+        out = None
+        for attempt in range(3):
+            wait = self.last + self.gap - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            self.last = time.time()
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json",
+                                                       **({"Content-Type": "application/json"} if body else {}),
+                                                       **(headers or {})},
+                                         data=json.dumps(body).encode() if body else None)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    out = json.loads(r.read() or b"null")
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    time.sleep(10 * (attempt + 1))
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError, ValueError):
+                break
+        self.cache[key] = out
+        return out
+
+
+class Sources:
+    """The metadata databases, asked in order; each field comes from the first that has it."""
+
+    def __init__(self, args):
+        self.web = Web()
+        self.tmdb_key = args.tmdb_api_key
+        self.omdb_key = args.omdb_api_key
+        self.tvmaze = not args.no_tvmaze
+        self.anilist = not args.no_anilist
+        self.names = [n for n, on in (("TMDB", self.tmdb_key), ("OMDb", self.omdb_key),
+                                      ("TVmaze", self.tvmaze), ("AniList", self.anilist)) if on]
+        self._maze = {}
+
+    # TMDB
+    def _tmdb(self, path, lang, **q):
+        if not self.tmdb_key:
+            return None
+        hdr = {}
+        if len(self.tmdb_key) > 40:  # v4 read access token
+            hdr["Authorization"] = f"Bearer {self.tmdb_key}"
+        else:
+            q["api_key"] = self.tmdb_key
+        q["language"] = lang
+        return self.web.get(f"https://api.themoviedb.org/3{path}?{urllib.parse.urlencode(q)}", hdr)
+
+    def _tmdb_tv_id(self, ids, lang):
+        if ids.get("Tmdb"):
+            return ids["Tmdb"]
+        for src, ext in (("Tvdb", "tvdb_id"), ("Imdb", "imdb_id")):
+            if ids.get(src):
+                r = self._tmdb(f"/find/{ids[src]}", lang, external_source=ext) or {}
+                if r.get("tv_results"):
+                    return r["tv_results"][0]["id"]
+        return None
+
+    # OMDb (IMDb data)
+    def _omdb(self, **q):
+        if not self.omdb_key:
+            return None
+        r = self.web.get("https://www.omdbapi.com/?" + urllib.parse.urlencode({**q, "apikey": self.omdb_key}))
+        return r if r and r.get("Response") == "True" else None
+
+    @staticmethod
+    def _omdb_date(d):
+        try:
+            return datetime.datetime.strptime(d, "%d %b %Y").strftime("%Y-%m-%dT00:00:00Z")
+        except (TypeError, ValueError):
+            return None
+
+    # TVmaze
+    def _maze_show(self, ids):
+        k = (ids.get("Tvdb"), ids.get("Imdb"))
+        if k not in self._maze:
+            show = None
+            if self.tvmaze:
+                if ids.get("Tvdb"):
+                    show = self.web.get(f"https://api.tvmaze.com/lookup/shows?thetvdb={ids['Tvdb']}")
+                if not show and ids.get("Imdb"):
+                    show = self.web.get(f"https://api.tvmaze.com/lookup/shows?imdb={ids['Imdb']}")
+            self._maze[k] = show
+        return self._maze[k]
+
+    # AniList (anime): by title and year only, so it's only used when they both match
+    def _anilist(self, title, year, movie):
+        if not self.anilist or not title:
+            return None
+        q = ("query($s:String,$f:MediaFormat){Media(search:$s,type:ANIME,format:$f){title{romaji english native}"
+             " synonyms seasonYear startDate{year month day} description(asHtml:false)}}")
+        r = self.web.get("https://graphql.anilist.co", body={"query": q, "variables": {
+            "s": title, "f": "MOVIE" if movie else None}})
+        m = ((r or {}).get("data") or {}).get("Media")
+        if not m or not year:
+            return None
+        start = (m.get("startDate") or {}).get("year") or m.get("seasonYear")
+        names = {(m["title"].get(k) or "").lower() for k in ("romaji", "english", "native")} | \
+                {x.lower() for x in m.get("synonyms") or []}
+        if start != year or title.lower() not in names:
+            return None
+        return m
+
+    # what each kind of item can get
+    def episode(self, ids, season, number, lang):
+        """Candidates for one episode: [(source, {"Name", "Overview", "PremiereDate"}), ...]"""
+        out = []
+        if season is None or number is None:
+            return out
+        tv = self._tmdb_tv_id(ids, lang) if self.tmdb_key else None
+        if tv:
+            e = self._tmdb(f"/tv/{tv}/season/{season}/episode/{number}", lang)
+            if e and e.get("id"):
+                out.append(("TMDB", {"Name": e.get("name"), "Overview": e.get("overview"),
+                                     "PremiereDate": e.get("air_date")}))
+        if ids.get("Imdb") and self.omdb_key:
+            e = self._omdb(i=ids["Imdb"], Season=season, Episode=number, plot="full")
+            if e:
+                out.append(("OMDb", {"Name": e.get("Title"), "Overview": e.get("Plot") if e.get("Plot") != "N/A"
+                                     else None, "PremiereDate": self._omdb_date(e.get("Released"))}))
+        show = self._maze_show(ids)
+        if show and show.get("id"):
+            e = self.web.get(f"https://api.tvmaze.com/shows/{show['id']}/episodebynumber?"
+                             f"season={season}&number={number}")
+            if e and e.get("id"):
+                out.append(("TVmaze", {"Name": e.get("name"), "Overview": strip_html(e.get("summary")),
+                                       "PremiereDate": e.get("airdate")}))
+        return out
+
+    def title(self, kind, ids, name, year, lang):
+        """Candidates for a film or a show."""
+        out = []
+        if self.tmdb_key:
+            if kind == "Movie":
+                tid = ids.get("Tmdb")
+                if not tid and ids.get("Imdb"):
+                    r = self._tmdb(f"/find/{ids['Imdb']}", lang, external_source="imdb_id") or {}
+                    tid = (r.get("movie_results") or [{}])[0].get("id")
+                m = self._tmdb(f"/movie/{tid}", lang) if tid else None
+                if m and m.get("id"):
+                    out.append(("TMDB", {"Overview": m.get("overview"), "PremiereDate": m.get("release_date")}))
+            else:
+                tv = self._tmdb_tv_id(ids, lang)
+                m = self._tmdb(f"/tv/{tv}", lang) if tv else None
+                if m and m.get("id"):
+                    out.append(("TMDB", {"Overview": m.get("overview"), "PremiereDate": m.get("first_air_date")}))
+        if ids.get("Imdb") and self.omdb_key:
+            m = self._omdb(i=ids["Imdb"], plot="full")
+            if m:
+                out.append(("OMDb", {"Overview": m.get("Plot") if m.get("Plot") != "N/A" else None,
+                                     "PremiereDate": self._omdb_date(m.get("Released"))}))
+        if kind == "Series":
+            show = self._maze_show(ids)
+            if show:
+                out.append(("TVmaze", {"Overview": strip_html(show.get("summary")),
+                                       "PremiereDate": show.get("premiered")}))
+        a = self._anilist(name, year, kind == "Movie")
+        if a:
+            d = a.get("startDate") or {}
+            date = f"{d['year']:04d}-{d['month']:02d}-{d['day']:02d}" if d.get("year") and d.get("month") \
+                and d.get("day") else None
+            out.append(("AniList", {"Overview": strip_html((a.get("description") or "").replace("<br>", " ")),
+                                    "PremiereDate": date}))
+        return out
 
 
 # ── what's wrong ──
@@ -244,44 +452,100 @@ def fix_refresh(c, bad, dry, log):
         log.append(f"re-fetch metadata for {n} items")
 
 
-def fill_from_arrs(c, bad, movie_by_dir, user, dry, log):
+def library_languages(c):
+    """[(folder, metadata language)] for each Jellyfin library, longest folder first."""
+    default = "en"
+    try:
+        default = c.jf("/System/Configuration").get("PreferredMetadataLanguage") or "en"
+    except urllib.error.HTTPError:
+        pass
+    out = []
+    for lib in c.jf("/Library/VirtualFolders"):
+        lang = (lib.get("LibraryOptions") or {}).get("PreferredMetadataLanguage") or default
+        out += [(loc.rstrip("/"), lang) for loc in lib.get("Locations") or []]
+    return sorted(out, key=lambda x: -len(x[0])), default
+
+
+def language_of(path, langs):
+    libs, default = langs
+    return next((lang for loc, lang in libs if (path or "").startswith(loc + "/")), default)
+
+
+def usable_date(d):
+    return bool(d) and bool(re.match(r"\d{4}-\d{2}-\d{2}", d)) and d[:4] > "1800"
+
+
+def fill_missing(c, bad, movie_by_dir, user, dry, log):
+    """Fill what's still missing from the metadata databases, then from Sonarr/Radarr."""
+    langs = library_languages(c)
+    series_ids = {}
     for b in bad:
         i = b["item"]
         if i.get("LockData"):
             continue
-        locked, src = set(i.get("LockedFields") or []), None
-        if i["Type"] == "Episode" and b["sonarr_series"]:
-            eps = sonarr_episodes(c, b["sonarr_series"]).get((i.get("Path") or "").rstrip("/"), [])
-            if len(eps) == 1:
-                e = eps[0]
-                src = {"Name": e.get("title"), "Overview": e.get("overview"), "PremiereDate": e.get("airDateUtc"),
-                       "IndexNumber": e.get("episodeNumber"), "ParentIndexNumber": e.get("seasonNumber")}
-        elif i["Type"] == "Movie":
-            m = movie_by_dir.get(os.path.dirname(i.get("Path") or ""))
-            if m:
-                src = {"Overview": m.get("overview"),
-                       "PremiereDate": m.get("inCinemas") or m.get("digitalRelease") or m.get("physicalRelease")}
-        if not src:
+        locked = set(i.get("LockedFields") or [])
+        lang = language_of(i.get("Path"), langs)
+        cands, number = [], {}
+        arr = None
+        if i["Type"] == "Episode":
+            if b["sonarr_series"]:
+                eps = sonarr_episodes(c, b["sonarr_series"]).get((i.get("Path") or "").rstrip("/"), [])
+                if len(eps) == 1:
+                    e = eps[0]
+                    number = {"IndexNumber": e.get("episodeNumber"), "ParentIndexNumber": e.get("seasonNumber")}
+                    arr = {"Name": e.get("title"), "Overview": e.get("overview"), "PremiereDate": e.get("airDateUtc")}
+            season = i.get("ParentIndexNumber") if i.get("IndexNumber") is not None else number.get("ParentIndexNumber")
+            num = i.get("IndexNumber") if i.get("IndexNumber") is not None else number.get("IndexNumber")
+            sid = i.get("SeriesId")
+            if sid and sid not in series_ids:
+                series_ids[sid] = (c.jf("/Items", Ids=sid, Fields="ProviderIds")["Items"] or [{}])[0].get("ProviderIds") or {}
+            cands = c.src.episode(series_ids.get(sid) or {}, season, num, lang)
+            if arr:
+                cands.append(("Sonarr", arr))
+        else:
+            cands = c.src.title(i["Type"], i.get("ProviderIds") or {}, i.get("Name"), i.get("ProductionYear"), lang)
+            if i["Type"] == "Movie":
+                m = movie_by_dir.get(os.path.dirname(i.get("Path") or ""))
+                if m:
+                    cands.append(("Radarr", {"Overview": m.get("overview"),
+                                             "PremiereDate": m.get("inCinemas") or m.get("digitalRelease")
+                                             or m.get("physicalRelease")}))
+        if not cands and not number:
             continue
         full = c.jf(f"/Items/{i['Id']}", userId=user)
-        change = {}
-        if "placeholder title" in b["problems"] and src.get("Name") and "Name" not in locked \
-                and not re.fullmatch(r"(Episode|TBA)\s*\d*", src["Name"], re.I):
-            change["Name"] = src["Name"]
+        change, used = {}, []
+
+        def first(field, ok):
+            for name, d in cands:
+                v = (d.get(field) or "").strip() if isinstance(d.get(field), str) else d.get(field)
+                if v and ok(v):
+                    used.append(name)
+                    return v
+            return None
+
+        if "placeholder title" in b["problems"] and "Name" not in locked:
+            v = first("Name", lambda t: fits_language(t, lang) and not re.fullmatch(
+                r"(Episode|TBA|TBD)\s*#?\d*", t, re.I) and t.lower() != (i.get("SeriesName") or "").lower())
+            if v:
+                change["Name"] = v
         ov = (full.get("Overview") or "").strip()
         if "Overview" not in locked:
-            if not ov and src.get("Overview"):
-                change["Overview"] = src["Overview"]
-            elif ov and HTML.search(ov):
-                change["Overview"] = html.unescape(re.sub(r"<[^>]+>", " ", ov)).strip()
-        if full.get("IndexNumber") is None and src.get("IndexNumber") is not None:
-            change["IndexNumber"] = src["IndexNumber"]
-            change["ParentIndexNumber"] = src["ParentIndexNumber"]
-        if not full.get("PremiereDate") and src.get("PremiereDate"):
-            change["PremiereDate"] = src["PremiereDate"]
-            change["ProductionYear"] = int(src["PremiereDate"][:4])
+            if not ov:
+                v = first("Overview", lambda t: len(t) > 15 and fits_language(t, lang))
+                if v:
+                    change["Overview"] = v
+            elif HTML.search(ov):
+                change["Overview"] = strip_html(ov)
+        if full.get("IndexNumber") is None and number.get("IndexNumber") is not None:
+            change.update(number)
+            used.append("Sonarr")
+        if not full.get("PremiereDate"):
+            v = first("PremiereDate", usable_date)
+            if v:
+                change["PremiereDate"] = v[:10] + "T00:00:00.0000000Z" if len(v) == 10 else v
+                change["ProductionYear"] = int(v[:4])
         if change:
-            log.append(f"fill {label(i)}: {', '.join(change)} from {'Sonarr' if i['Type'] == 'Episode' else 'Radarr'}")
+            log.append(f"fill {label(i)}: {', '.join(change)} from {', '.join(dict.fromkeys(used)) or 'cleanup'}")
             if not dry:
                 full.update(change)
                 try:
@@ -300,6 +564,7 @@ def run(c, dry, report_path, verbose):
     users = c.jf("/Users")
     user = next((u["Id"] for u in users if u.get("Policy", {}).get("IsAdministrator")), users[0]["Id"])
     log = []
+    print("Sources: " + ", ".join(c.src.names + [n for n, on in (("Sonarr", c.son), ("Radarr", c.rad)) if on]))
     items, bad, movies = scan(c)
     before = count(bad)
     print(f"{len(items)} films, shows and episodes; {len(bad)} with problems: "
@@ -319,7 +584,7 @@ def run(c, dry, report_path, verbose):
         if not dry and bad:
             time.sleep(c.settle)
             items, bad, movies = scan(c)
-        fill_from_arrs(c, bad, movies, user, dry, log)
+        fill_missing(c, bad, movies, user, dry, log)
         if not dry and bad:
             time.sleep(10)
             items, bad, movies = scan(c)
@@ -352,6 +617,10 @@ def main(argv=None):
     ap.add_argument("--sonarr-api-key", default=e("SONARR_API_KEY"))
     ap.add_argument("--radarr-url", default=e("RADARR_URL"))
     ap.add_argument("--radarr-api-key", default=e("RADARR_API_KEY"))
+    ap.add_argument("--tmdb-api-key", default=e("TMDB_API_KEY"), help="themoviedb.org key (v3 key or v4 token)")
+    ap.add_argument("--omdb-api-key", default=e("OMDB_API_KEY"), help="omdbapi.com key (IMDb data)")
+    ap.add_argument("--no-tvmaze", action="store_true", help="don't ask TVmaze")
+    ap.add_argument("--no-anilist", action="store_true", help="don't ask AniList")
     ap.add_argument("--path-map", action="append", metavar="ARR_PATH=JELLYFIN_PATH",
                     help="map an arr path prefix to Jellyfin's (repeatable)")
     ap.add_argument("--rename", action="store_true",
